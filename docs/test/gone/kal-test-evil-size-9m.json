@@ -1,0 +1,7 @@
+{
+ "handle": "kal-test-evil-size-9m",
+ "status": "moved",
+ "to": "https://example.com/x",
+ "title": "<img src=x onerror=alert(1)>",
+ "gone_at": "2026-12-17T00:00:00Z"
+}

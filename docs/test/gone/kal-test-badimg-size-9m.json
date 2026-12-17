@@ -1,0 +1,7 @@
+{
+ "handle": "kal-test-badimg-size-9m",
+ "status": "gone",
+ "title": "TEST bad image Size 9M",
+ "image": "javascript:alert(1)",
+ "gone_at": "2026-12-17T00:00:00Z"
+}
