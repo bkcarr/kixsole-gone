@@ -2,26 +2,28 @@
 """Kix & Sole gone-pair snapshots for the store's 404 page.
 
 Every run reads the live product list (kixandsole.com/products.json, all pages). data/live.json keeps each live pair
-(by product id): handle, title, cover image. A pair that was live last run and is missing now gets
-docs/gone/<handle>.json, served by GitHub Pages to the theme's assets/gone-pair.js:
-  status "sold"  — gone (photo mirrored to docs/img/<handle>.jpg; the page shows it with a SOLD band)
-  status "moved" — same product id still live under a new handle (page sends the shopper there)
-  status "twin"  — a different live product has the exact same title (a deleted duplicate; page: "Still available")
-A handle that is live again loses its gone file. GUARD: any read error, 0 products, or more than MAX_DROP of last
-run's pairs gone at once → GuardError, nothing written (a broken read must never mark the store sold).
-Plan: Kix plans/SOLD-PAIR-SYSTEM-PLAN-2026-12-17.md §8. Tests: tests/test_snapshot.py.
+(by product id): handle, title, cover image. docs/gone/<handle>.json is served by GitHub Pages to the theme's
+assets/gone-pair.js:
+  status "gone"  — off the store (photo mirrored to docs/img/<handle>.jpg; the page shows it under a SOLD OUT band).
+                   The store cannot tell a sale from a pair TJ pulled (Draft), so the record never says "sold".
+  status "moved" — same product id live under a new handle (page sends the shopper there)
+  status "twin"  — a different live product has the exact same title (a deleted duplicate; page sends the shopper there)
+A pair missing from the list goes to data/missing.json first. It becomes "gone" only when the NEXT read misses it too
+AND the store answers 404 for /products/<handle>.js; a 200 or an error keeps it waiting. Every run re-checks old
+records (a relisted copy turns "gone" into "twin"; a twin whose copy left turns "gone"), and a handle live again loses
+its record. GUARD: a read error or 0 products → GuardError, nothing written.
+Plan: Kix plans/SOLD-PAIR-SYSTEM-PLAN-2026-12-17.md §8–9. Tests: tests/test_snapshot.py.
 """
 import json
 import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 
 STORE = 'https://kixandsole.com'
 UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
-MAX_DROP = 0.25
-MIN_DROP = 5  # always allowed per run, whatever the share
 SAFE = re.compile(r'^[a-z0-9][a-z0-9-]{0,254}$')
 
 
@@ -57,6 +59,18 @@ def fetch_products(get=_get):
 
 def _download(url):
     return _get(url, timeout=30)
+
+
+def _probe(handle):
+    """HTTP status the storefront gives /products/<handle>.js (404 = not on the store: deleted or Draft)."""
+    req = urllib.request.Request(f'{STORE}/products/{handle}.js', headers={'User-Agent': UA})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 200):
+            return e.code
+        raise
 
 
 def _norm(t):
@@ -106,9 +120,28 @@ def _gone_path(root, handle):
     return os.path.join(root, 'docs', 'gone', handle + '.json')
 
 
-def run(root, products, now, download=_download):
+def _rec(root, h):
+    return _load(_gone_path(root, h), None)
+
+
+def _drop(root, h):
+    for p in (_gone_path(root, h), os.path.join(root, 'docs', 'img', h + '.jpg')):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def _mark_gone(root, h, title, image, now, download, extra=None):
+    img = _mirror(root, h, image, download) if image and not image.startswith('img/') else (image or '')
+    rec = {'handle': h, 'status': 'gone', 'title': title, 'image': img, 'gone_at': now}
+    rec.update(extra or {})
+    _write(_gone_path(root, h), rec)
+
+
+def run(root, products, now, download=_download, probe=_probe):
     live_path = os.path.join(root, 'data', 'live.json')
+    miss_path = os.path.join(root, 'data', 'missing.json')
     prev = _load(live_path, {})
+    missing = _load(miss_path, {})
     if not products:
         raise GuardError('0 products read')
     cur = {}
@@ -117,51 +150,89 @@ def run(root, products, now, download=_download):
         if not SAFE.match(h):
             continue
         cur[str(p['id'])] = {'handle': h, 'title': p.get('title', ''), 'image': _cover(p)}
-    gone_ids = sorted(i for i in prev if i not in cur)
-    pend_path = os.path.join(root, 'data', 'pending-drop.json')
-    if prev and len(gone_ids) > max(MIN_DROP, MAX_DROP * len(prev)):
-        # A real mass removal (TJ pulls many listings) is accepted when the NEXT read shows the same missing set.
-        if _load(pend_path, None) != gone_ids:
-            _write(pend_path, gone_ids)
-            raise GuardError(f'{len(gone_ids)} of {len(prev)} pairs missing in one read: held until the next read agrees')
-    if os.path.exists(pend_path):
-        os.remove(pend_path)
-
     live_handles = {v['handle'] for v in cur.values()}
     by_title = {}
     for v in cur.values():
         by_title.setdefault(_norm(v['title']), v['handle'])
-    result = {'gone': [], 'moved': [], 'twin': [], 'back': []}
+    result = {'gone': [], 'moved': [], 'twin': [], 'back': [], 'pending': []}
 
-    for i, old in prev.items():
-        h = old['handle']
-        if h in live_handles:
-            continue
-        if i in cur:  # same product, new handle
-            _write(_gone_path(root, h), {'handle': h, 'status': 'moved', 'to': cur[i]['handle'], 'title': old['title'], 'gone_at': now})
-            result['moved'].append(h)
-            continue
+    def settle(h, old):
         twin = by_title.get(_norm(old['title']))
-        if twin:
-            _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': old['title'], 'gone_at': now})
+        if twin and twin != h:
+            _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': old['title'],
+                                         'image': old.get('image', ''), 'gone_at': now})
             result['twin'].append(h)
-            continue
-        img = _mirror(root, h, old.get('image', ''), download)
-        _write(_gone_path(root, h), {'handle': h, 'status': 'sold', 'title': old['title'], 'image': img, 'gone_at': now})
-        result['gone'].append(h)
+        else:
+            _mark_gone(root, h, old['title'], old.get('image', ''), now, download)
+            result['gone'].append(h)
 
+    # 1. Same product id live under a new handle: a fact, recorded at once.
+    for i, old in prev.items():
+        if i in cur and cur[i]['handle'] != old['handle']:
+            _write(_gone_path(root, old['handle']), {'handle': old['handle'], 'status': 'moved', 'to': cur[i]['handle'],
+                                                     'title': old['title'], 'image': old.get('image', ''), 'gone_at': now})
+            result['moved'].append(old['handle'])
+
+    # 2. Missing pairs: waiting since an earlier read → check with the store; new → wait one read.
+    new_missing = {}
+    for i, old in {**missing, **{k: v for k, v in prev.items() if k not in cur}}.items():
+        h = old['handle']
+        if i in cur or h in live_handles:
+            continue
+        if i not in missing:
+            new_missing[i] = old
+            result['pending'].append(h)
+            continue
+        try:
+            st = probe(h)
+        except Exception:
+            st = None
+        if st == 404:
+            settle(h, old)
+        else:
+            new_missing[i] = old
+            result['pending'].append(h)
+
+    # 3. Re-check every older record against this read.
     gdir = os.path.join(root, 'docs', 'gone')
+    done = set(result['gone'] + result['twin'] + result['moved'])
     if os.path.isdir(gdir):
-        for f in os.listdir(gdir):
-            h = f[:-5] if f.endswith('.json') else None
-            if h and h in live_handles:
-                os.remove(os.path.join(gdir, f))
-                img = os.path.join(root, 'docs', 'img', h + '.jpg')
-                if os.path.exists(img):
-                    os.remove(img)
+        for f in sorted(os.listdir(gdir)):
+            if not f.endswith('.json'):
+                continue
+            h = f[:-5]
+            if h in live_handles:
+                _drop(root, h)
                 result['back'].append(h)
+                continue
+            if h in done:
+                continue
+            rec = _rec(root, h)
+            if not rec:
+                continue
+            st = rec.get('status')
+            if st == 'sold':  # records written before 2026-12-17 A2 fix
+                rec['status'] = st = 'gone'
+                _write(_gone_path(root, h), rec)
+            if st == 'gone':
+                twin = by_title.get(_norm(rec.get('title', '')))
+                if twin:
+                    _write(_gone_path(root, h), {**rec, 'status': 'twin', 'to': twin})
+                    result['twin'].append(h)
+            elif st in ('twin', 'moved') and rec.get('to') not in live_handles:
+                moved_to = next((v['handle'] for k, v in cur.items() if prev.get(k, {}).get('handle') == rec.get('to')), None)
+                twin = by_title.get(_norm(rec.get('title', '')))
+                if moved_to:
+                    _write(_gone_path(root, h), {**rec, 'status': 'moved', 'to': moved_to})
+                elif twin:
+                    _write(_gone_path(root, h), {**rec, 'status': 'twin', 'to': twin})
+                else:
+                    _mark_gone(root, h, rec.get('title', ''), rec.get('image', ''), now, download,
+                               {k: rec[k] for k in ('backfilled',) if k in rec})
+                    result['gone'].append(h)
 
     _write(live_path, cur)
+    _write(miss_path, new_missing)
     os.makedirs(gdir, exist_ok=True)
     return result
 
@@ -180,11 +251,10 @@ def backfill(root, rows, now, download=_download):
             continue
         twin = by_title.get(_norm(r.get('title', '')))
         if twin:
-            _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': r.get('title', ''), 'gone_at': now, 'backfilled': True})
+            _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': r.get('title', ''), 'image': r.get('image', ''), 'gone_at': now, 'backfilled': True})
             n += 1
             continue
-        img = _mirror(root, h, r.get('image', ''), download)
-        _write(_gone_path(root, h), {'handle': h, 'status': 'sold', 'title': r.get('title', ''), 'image': img, 'gone_at': now, 'backfilled': True})
+        _mark_gone(root, h, r.get('title', ''), r.get('image', ''), now, download, {'backfilled': True})
         n += 1
     return n
 
@@ -201,7 +271,7 @@ def main():
     except GuardError as e:
         print('GUARD:', e, file=sys.stderr)
         sys.exit(2)
-    print(f'live {len(products)} · sold {len(r["gone"])} · moved {len(r["moved"])} · twin {len(r["twin"])} · back {len(r["back"])}')
+    print(f'live {len(products)} · gone {len(r["gone"])} · moved {len(r["moved"])} · twin {len(r["twin"])} · back {len(r["back"])} · waiting {len(r["pending"])}')
     for k, v in r.items():
         for h in v:
             print(k, h)
