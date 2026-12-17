@@ -20,6 +20,8 @@ jobs:
       - name: snapshot
         run: python3 -I snapshot.py
       - name: commit if changed
+        # always(): a STUCK exit (3) still saves what the run learned; a read error wrote nothing, so nothing commits
+        if: always()
         run: |
           git config user.name "kixsole-gone bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

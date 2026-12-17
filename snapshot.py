@@ -10,7 +10,8 @@ assets/gone-pair.js:
   status "twin"  — a different live product has the exact same title (a deleted duplicate; page sends the shopper there)
 A pair missing from the list goes to data/missing.json first. It becomes "gone" only when the NEXT read misses it too
 AND the store answers 404 for /products/<handle>.js; a 200 or an error keeps it waiting. Every run re-checks old
-records (a relisted copy turns "gone" into "twin"; a twin whose copy left turns "gone"), and a handle live again loses
+records (a relisted copy turns "gone" into "twin"; a twin/moved record whose target is CONFIRMED gone turns "gone"),
+and a handle live again loses
 its record. GUARD: a read error or 0 products → GuardError, nothing written.
 Plan: Kix plans/SOLD-PAIR-SYSTEM-PLAN-2026-12-17.md §8–9. Tests: tests/test_snapshot.py.
 """
@@ -77,6 +78,19 @@ def _norm(t):
     return re.sub(r'\s+', ' ', (t or '').strip().lower())
 
 
+def _twin_key(t):
+    """Two listings are copies of one pair only when the shared title names the size (else: maybe another size)."""
+    n = _norm(t)
+    return n if re.search(r'\bsize\b', n) else None
+
+
+def _ts(t):
+    return time.mktime(time.strptime(t, '%Y-%m-%dT%H:%M:%SZ'))
+
+
+STUCK_H = 6
+
+
 def _cover(p):
     imgs = p.get('images') or []
     return imgs[0].get('src', '') if imgs else ''
@@ -137,7 +151,18 @@ def _mark_gone(root, h, title, image, now, download, extra=None):
     _write(_gone_path(root, h), rec)
 
 
-def run(root, products, now, download=_download, probe=_probe):
+def _img(root, h, url, download):
+    return _mirror(root, h, url, download) if url and not url.startswith('img/') else (url or '')
+
+
+def stuck(root, now):
+    """Pairs waiting more than STUCK_H hours because the store check keeps erroring (not because it answers 200)."""
+    m = _load(os.path.join(root, 'data', 'missing.json'), {})
+    return sorted(v['handle'] for v in m.values()
+                  if v.get('probe') == 'error' and v.get('first_missed') and _ts(now) - _ts(v['first_missed']) > STUCK_H * 3600)
+
+
+def run(root, products, now, download=_download, probe=_probe, pause=0.5):
     live_path = os.path.join(root, 'data', 'live.json')
     miss_path = os.path.join(root, 'data', 'missing.json')
     prev = _load(live_path, {})
@@ -153,14 +178,16 @@ def run(root, products, now, download=_download, probe=_probe):
     live_handles = {v['handle'] for v in cur.values()}
     by_title = {}
     for v in cur.values():
-        by_title.setdefault(_norm(v['title']), v['handle'])
+        k = _twin_key(v['title'])
+        if k:
+            by_title.setdefault(k, v['handle'])
     result = {'gone': [], 'moved': [], 'twin': [], 'back': [], 'pending': []}
 
     def settle(h, old):
-        twin = by_title.get(_norm(old['title']))
+        twin = by_title.get(_twin_key(old['title']))
         if twin and twin != h:
             _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': old['title'],
-                                         'image': old.get('image', ''), 'gone_at': now})
+                                         'image': _img(root, h, old.get('image', ''), download), 'gone_at': now})
             result['twin'].append(h)
         else:
             _mark_gone(root, h, old['title'], old.get('image', ''), now, download)
@@ -170,7 +197,8 @@ def run(root, products, now, download=_download, probe=_probe):
     for i, old in prev.items():
         if i in cur and cur[i]['handle'] != old['handle']:
             _write(_gone_path(root, old['handle']), {'handle': old['handle'], 'status': 'moved', 'to': cur[i]['handle'],
-                                                     'title': old['title'], 'image': old.get('image', ''), 'gone_at': now})
+                                                     'title': old['title'], 'image': _img(root, old['handle'], old.get('image', ''), download),
+                                                     'gone_at': now})
             result['moved'].append(old['handle'])
 
     # 2. Missing pairs: waiting since an earlier read → check with the store; new → wait one read.
@@ -180,9 +208,11 @@ def run(root, products, now, download=_download, probe=_probe):
         if i in cur or h in live_handles:
             continue
         if i not in missing:
-            new_missing[i] = old
+            new_missing[i] = {**old, 'first_missed': now}
             result['pending'].append(h)
             continue
+        if pause:
+            time.sleep(pause)
         try:
             st = probe(h)
         except Exception:
@@ -190,7 +220,7 @@ def run(root, products, now, download=_download, probe=_probe):
         if st == 404:
             settle(h, old)
         else:
-            new_missing[i] = old
+            new_missing[i] = {**old, 'first_missed': old.get('first_missed', now), 'probe': 'error' if st is None else str(st)}
             result['pending'].append(h)
 
     # 3. Re-check every older record against this read.
@@ -215,18 +245,19 @@ def run(root, products, now, download=_download, probe=_probe):
                 rec['status'] = st = 'gone'
                 _write(_gone_path(root, h), rec)
             if st == 'gone':
-                twin = by_title.get(_norm(rec.get('title', '')))
+                twin = by_title.get(_twin_key(rec.get('title', '')))
                 if twin:
                     _write(_gone_path(root, h), {**rec, 'status': 'twin', 'to': twin})
                     result['twin'].append(h)
             elif st in ('twin', 'moved') and rec.get('to') not in live_handles:
                 moved_to = next((v['handle'] for k, v in cur.items() if prev.get(k, {}).get('handle') == rec.get('to')), None)
-                twin = by_title.get(_norm(rec.get('title', '')))
+                twin = by_title.get(_twin_key(rec.get('title', ''))) if st == 'twin' else None
+                to_rec = _rec(root, rec.get('to', '')) if SAFE.match(rec.get('to', '')) else None
                 if moved_to:
                     _write(_gone_path(root, h), {**rec, 'status': 'moved', 'to': moved_to})
                 elif twin:
                     _write(_gone_path(root, h), {**rec, 'status': 'twin', 'to': twin})
-                else:
+                elif to_rec and to_rec.get('status') == 'gone':  # its target is confirmed gone (two reads + 404)
                     _mark_gone(root, h, rec.get('title', ''), rec.get('image', ''), now, download,
                                {k: rec[k] for k in ('backfilled',) if k in rec})
                     result['gone'].append(h)
@@ -243,13 +274,16 @@ def backfill(root, rows, now, download=_download):
     live = {v['handle'] for v in cur}
     by_title = {}
     for v in cur:
-        by_title.setdefault(_norm(v['title']), v['handle'])
+        k = _twin_key(v['title'])
+        if k:
+            by_title.setdefault(k, v['handle'])
     n = 0
     for r in rows:
         h = r.get('handle', '')
         if not SAFE.match(h) or h in live or os.path.exists(_gone_path(root, h)):
             continue
-        twin = by_title.get(_norm(r.get('title', '')))
+        k = _twin_key(r.get('title', ''))
+        twin = by_title.get(k) if k else None
         if twin:
             _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': r.get('title', ''), 'image': r.get('image', ''), 'gone_at': now, 'backfilled': True})
             n += 1
@@ -271,10 +305,14 @@ def main():
     except GuardError as e:
         print('GUARD:', e, file=sys.stderr)
         sys.exit(2)
+    s = stuck(root, now)
     print(f'live {len(products)} · gone {len(r["gone"])} · moved {len(r["moved"])} · twin {len(r["twin"])} · back {len(r["back"])} · waiting {len(r["pending"])}')
     for k, v in r.items():
         for h in v:
             print(k, h)
+    if s:
+        print(f'STUCK: {len(s)} pair(s) waiting over {STUCK_H} h because the store check keeps failing:', ' '.join(s), file=sys.stderr)
+        sys.exit(3)
 
 
 if __name__ == '__main__':

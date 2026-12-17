@@ -38,7 +38,7 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.d)
 
     def run_once(self, products, now='2026-12-17T10:00:00Z', download=None):
-        return S.run(self.d, products, now=now, download=download or self.download, probe=self.probe)
+        return S.run(self.d, products, now=now, download=download or self.download, probe=self.probe, pause=0)
 
     def run_twice(self, products, download=None):
         """A pair counts as gone only when two reads in a row miss it and the store answers 404 for it."""
@@ -144,13 +144,14 @@ class TestSnapshot(Base):
         self.assertEqual(g['to'], 'aj12-size-13m-1')
 
     def test_twin_record_becomes_gone_when_the_twin_leaves(self):
-        self.run_once([prod(1, 'x', 'X Size 9M'), prod(5, 'x-1', 'X Size 9M'), prod(2, 'b', 'B')])
-        self.run_twice([prod(5, 'x-1', 'X Size 9M'), prod(2, 'b', 'B')])
-        self.assertEqual(self.gone('x')['status'], 'twin')
+        self.run_once([prod(1, 'x-size-9m', 'X Size 9M'), prod(5, 'x-size-9m-1', 'X Size 9M'), prod(2, 'b', 'B')])
+        self.run_twice([prod(5, 'x-size-9m-1', 'X Size 9M'), prod(2, 'b', 'B')])
+        self.assertEqual(self.gone('x-size-9m')['status'], 'twin')
+        self.assertEqual(self.gone('x-size-9m')['image'], 'img/x-size-9m.jpg')  # photo copied when the record is written
         self.run_twice([prod(2, 'b', 'B')])
-        self.assertEqual(self.gone('x')['status'], 'gone')
-        self.assertEqual(self.gone('x')['image'], 'img/x.jpg')
-        self.assertEqual(self.gone('x-1')['status'], 'gone')
+        self.assertEqual(self.gone('x-size-9m')['status'], 'gone')
+        self.assertEqual(self.gone('x-size-9m')['image'], 'img/x-size-9m.jpg')
+        self.assertEqual(self.gone('x-size-9m-1')['status'], 'gone')
 
     def test_moved_record_follows_a_second_rename(self):
         self.run_once([prod(1, 'h1', 'A'), prod(2, 'b', 'B')])
@@ -158,6 +159,48 @@ class TestSnapshot(Base):
         self.run_once([prod(1, 'h3', 'A'), prod(2, 'b', 'B')])
         self.assertEqual(self.gone('h1')['to'], 'h3')
         self.assertEqual(self.gone('h2')['to'], 'h3')
+
+    def test_twin_whose_copy_misses_one_read_stays_twin(self):
+        self.status['x-size-9m-1'] = 200
+        self.run_once([prod(1, 'x-size-9m', 'X Size 9M'), prod(5, 'x-size-9m-1', 'X Size 9M'), prod(2, 'b', 'B')])
+        self.run_twice([prod(5, 'x-size-9m-1', 'X Size 9M'), prod(2, 'b', 'B')])
+        self.run_once([prod(2, 'b', 'B')])  # one short read: the copy is only waiting
+        self.assertEqual(self.gone('x-size-9m')['status'], 'twin')
+        self.run_once([prod(2, 'b', 'B')])  # second miss, but the store still sells it (200)
+        self.assertEqual(self.gone('x-size-9m')['status'], 'twin')
+
+    def test_moved_whose_target_misses_one_read_stays_moved(self):
+        self.run_once([prod(1, 'h1', 'A'), prod(2, 'b', 'B')])
+        self.run_once([prod(1, 'h2', 'A'), prod(2, 'b', 'B')])
+        self.run_once([prod(2, 'b', 'B')])
+        self.assertEqual(self.gone('h1')['status'], 'moved')
+
+    def test_same_title_without_a_size_is_not_a_twin(self):
+        self.run_once([prod(1, 'kobe-5-dark-knight', 'Nike Kobe 5 Dark Knight'), prod(5, 'kobe-5-dark-knight-1', 'Nike Kobe 5 Dark Knight'), prod(2, 'b', 'B')])
+        self.run_twice([prod(5, 'kobe-5-dark-knight-1', 'Nike Kobe 5 Dark Knight'), prod(2, 'b', 'B')])
+        self.assertEqual(self.gone('kobe-5-dark-knight')['status'], 'gone')  # could be another size: never redirect
+
+    def test_moved_record_copies_the_photo(self):
+        self.run_once([prod(1, 'h1', 'A'), prod(2, 'b', 'B')])
+        self.run_once([prod(1, 'h2', 'A'), prod(2, 'b', 'B')])
+        self.assertEqual(self.gone('h1')['image'], 'img/h1.jpg')
+
+    def test_waiting_records_first_missed_and_probe_errors(self):
+        self.status['a'] = OSError('429')
+        self.run_once([prod(1, 'a', 'A'), prod(2, 'b', 'B')], now='2026-12-17T10:00:00Z')
+        self.run_once([prod(2, 'b', 'B')], now='2026-12-17T10:15:00Z')
+        self.run_once([prod(2, 'b', 'B')], now='2026-12-17T17:00:00Z')
+        m = json.load(open(os.path.join(self.d, 'data', 'missing.json')))
+        self.assertEqual(m['1']['first_missed'], '2026-12-17T10:15:00Z')
+        self.assertEqual(S.stuck(self.d, '2026-12-17T17:00:00Z'), ['a'])  # > 6 h of check errors: the run must fail
+        self.assertEqual(S.stuck(self.d, '2026-12-17T12:00:00Z'), [])
+
+    def test_waiting_because_the_store_answers_200_is_not_stuck(self):
+        self.status['a'] = 200
+        self.run_once([prod(1, 'a', 'A'), prod(2, 'b', 'B')])
+        self.run_once([prod(2, 'b', 'B')], now='2026-12-17T10:15:00Z')
+        self.run_once([prod(2, 'b', 'B')], now='2026-12-17T20:00:00Z')
+        self.assertEqual(S.stuck(self.d, '2026-12-17T20:00:00Z'), [])
 
     def test_guard_empty_read_changes_nothing(self):
         self.run_once([prod(1, 'a', 'A'), prod(2, 'b', 'B')])
