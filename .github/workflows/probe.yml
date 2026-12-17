@@ -1,0 +1,11 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+          for i in 1 2 3; do curl -s -o p.json -w "products.json HTTP %{http_code} %{size_download}\n" -A "$UA" "https://kixandsole.com/products.json?limit=250&page=1"; sleep 5; done
+          python3 -c "import json;print('products',len(json.load(open('p.json'))['products']))" || head -c 300 p.json
+          curl -s -o /dev/null -w "cdn image HTTP %{http_code}\n" -A "$UA" "https://cdn.shopify.com/s/files/1/0664/6575/7473/files/placeholder.jpg"
