@@ -138,5 +138,15 @@ class TestSnapshot(Base):
         self.assertEqual(S.backfill(self.d, [{'handle': 'b', 'title': 'B', 'image': ''}], now='x', download=self.download), 0)  # live → skipped
 
 
+class TestBackfillTwin(Base):
+    def test_backfill_with_live_twin_is_twin(self):
+        self.run_once([prod(5, 'aj12-size-13m-1', 'AJ12 Gamma Size 13M'), prod(2, 'b', 'B')])
+        S.backfill(self.d, [{'handle': 'aj12-size-13m', 'title': 'AJ12 Gamma Size 13M', 'image': 'https://cdn.shopify.com/x.jpg'}],
+                   now='t', download=self.download)
+        g = self.gone('aj12-size-13m')
+        self.assertEqual(g['status'], 'twin')
+        self.assertEqual(g['to'], 'aj12-size-13m-1')
+
+
 if __name__ == '__main__':
     unittest.main()

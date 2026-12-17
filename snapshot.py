@@ -168,11 +168,20 @@ def run(root, products, now, download=_download):
 
 def backfill(root, rows, now, download=_download):
     """Pairs that left before the job existed: rows of {handle, title, image}. Live handles are skipped."""
-    live = {v['handle'] for v in _load(os.path.join(root, 'data', 'live.json'), {}).values()}
+    cur = _load(os.path.join(root, 'data', 'live.json'), {}).values()
+    live = {v['handle'] for v in cur}
+    by_title = {}
+    for v in cur:
+        by_title.setdefault(_norm(v['title']), v['handle'])
     n = 0
     for r in rows:
         h = r.get('handle', '')
         if not SAFE.match(h) or h in live or os.path.exists(_gone_path(root, h)):
+            continue
+        twin = by_title.get(_norm(r.get('title', '')))
+        if twin:
+            _write(_gone_path(root, h), {'handle': h, 'status': 'twin', 'to': twin, 'title': r.get('title', ''), 'gone_at': now, 'backfilled': True})
+            n += 1
             continue
         img = _mirror(root, h, r.get('image', ''), download)
         _write(_gone_path(root, h), {'handle': h, 'status': 'sold', 'title': r.get('title', ''), 'image': img, 'gone_at': now, 'backfilled': True})
