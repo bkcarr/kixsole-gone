@@ -1,2 +1,22 @@
 __pycache__/
 *.tmp
+# added 2026-12-18 git rollout
+.env
+*.env
+.env.*
+!.env.example
+.dev.vars*
+*.pem
+*.key
+*token*.json
+*credentials*.json
+.gcp/
+secrets/
+node_modules/
+.venv/
+venv/
+.wrangler/
+.next/
+dist/
+*.log
+.DS_Store
